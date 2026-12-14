@@ -1,0 +1,336 @@
+openapi: 3.0.3
+info:
+  title: Yanki Service API
+  version: 1.0.0
+  description: |
+    Monedero móvil YANKI (F7) para personas que no necesitan cuenta bancaria. Este servicio no llama a
+    otros por REST: conoce las tarjetas de débito por `debit-card-created` y mueve dinero de cuentas con
+    el comando `account-movement-requested`.
+
+    - Registro con tipo y número de documento, celular, IMEI y correo. El monedero empieza con saldo 0.
+    - Pagos usando solo el número de celular.
+    - Si el monedero tiene tarjeta de débito asociada, sus pagos se registran en la cuenta principal de
+      esa tarjeta (debito y abono los hace account-service).
+    - Los monederos se guardan en Redis (caché por celular, 10 minutos) solo para consultas.
+
+    Respuesta de `POST /yanki/payments`:
+    - **201** con `COMPLETED` cuando ninguno de los dos monederos tiene tarjeta (todo se resuelve aquí).
+    - **202** con `PENDING` cuando interviene una cuenta bancaria; el resultado se consulta con
+      `GET /yanki/payments/{id}`.
+
+    Seguridad (API Gateway): todas las rutas requieren `Authorization: Bearer <token>`.
+    `PUT` solo está permitido para el rol `ADMIN` (asociar tarjeta de débito).
+
+    Los campos sin valor (`null`) se omiten en las respuestas JSON.
+
+servers:
+  - url: http://localhost:8080
+    description: API Gateway
+security:
+  - bearerAuth: []
+tags:
+  - name: Wallets
+  - name: Payments
+paths:
+  /yanki/wallets:
+    post:
+      tags: [Wallets]
+      operationId: createWallet
+      summary: Registra un monedero YANKI
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/YankiWalletRequest'
+            example:
+              documentType: DNI
+              documentNumber: '45678912'
+              phoneNumber: '987654321'
+              imei: '356938035643809'
+              email: ana.perez@mail.com
+      responses:
+        '201':
+          description: Monedero creado con saldo 0
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/YankiWalletResponse'
+        '400':
+          description: Celular ya registrado o datos inválidos
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                duplicado:
+                  value: {status: 400, message: Phone number already registered, timestamp: '2026-12-14T10:15:30.123'}
+                celular:
+                  value: {status: 400, message: 'phoneNumber: must have 9 digits and start with 9', timestamp: '2026-12-14T10:15:30.123'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /yanki/wallets/{phoneNumber}:
+    get:
+      tags: [Wallets]
+      operationId: findWalletByPhone
+      summary: Consulta un monedero por celular (usa la caché Redis)
+      parameters:
+        - $ref: '#/components/parameters/PhoneNumber'
+      responses:
+        '200':
+          description: Monedero encontrado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/YankiWalletResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/WalletNotFound'
+  /yanki/wallets/{phoneNumber}/debit-card:
+    put:
+      tags: [Wallets]
+      operationId: associateDebitCard
+      summary: Asocia una tarjeta de débito al monedero (solo ADMIN)
+      parameters:
+        - $ref: '#/components/parameters/PhoneNumber'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DebitCardAssociationRequest'
+            example:
+              cardNumber: '4123456789012345'
+      responses:
+        '200':
+          description: Monedero con tarjeta y cuenta principal asociadas
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/YankiWalletResponse'
+        '400':
+          description: La tarjeta no existe (aún no llegó su evento) o el número es inválido
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                status: 400
+                message: 'Debit card not found: 4123456789012345'
+                timestamp: '2026-12-14T10:15:30.123'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/WalletNotFound'
+  /yanki/payments:
+    post:
+      tags: [Payments]
+      operationId: payWithYanki
+      summary: Envía un pago de un celular a otro
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/YankiPaymentRequest'
+            example:
+              senderPhone: '987654321'
+              receiverPhone: '912345678'
+              amount: 25.00
+      responses:
+        '201':
+          description: Pago completado en la misma petición (monedero a monedero)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/YankiPaymentResponse'
+        '202':
+          description: Pago pendiente; espera la respuesta de account-service por Kafka
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/YankiPaymentResponse'
+        '400':
+          description: Regla de negocio o validación incumplida
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                saldo:
+                  value: {status: 400, message: Insufficient wallet balance, timestamp: '2026-12-14T10:15:30.123'}
+                mismoMonedero:
+                  value: {status: 400, message: Sender and receiver must be different wallets, timestamp: '2026-12-14T10:15:30.123'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/WalletNotFound'
+        '500':
+          description: No se pudo enviar el comando a Kafka; el pago queda FAILED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /yanki/payments/{id}:
+    get:
+      tags: [Payments]
+      operationId: findYankiPayment
+      summary: Consulta el estado de un pago
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Pago con estado PENDING, COMPLETED o FAILED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/YankiPaymentResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Pago no encontrado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                status: 404
+                message: 'Payment not found with id: 6751f0c2a1b2c3d4e5f60718'
+                timestamp: '2026-12-14T10:15:30.123'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    PhoneNumber:
+      name: phoneNumber
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Phone'
+  responses:
+    Unauthorized:
+      description: Token ausente, inválido o expirado (lo responde el API Gateway, sin cuerpo)
+    Forbidden:
+      description: El rol del token no es ADMIN y la operación es PUT (API Gateway, sin cuerpo)
+    WalletNotFound:
+      description: No existe un monedero con ese celular
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            status: 404
+            message: 'Yanki wallet not found with phone number: 900000000'
+            timestamp: '2026-12-14T10:15:30.123'
+  schemas:
+    Phone:
+      type: string
+      pattern: '^9\d{8}$'
+      example: '987654321'
+    DocumentType:
+      type: string
+      enum: [DNI, CEX, PASSPORT]
+    PaymentStatus:
+      type: string
+      enum: [PENDING, COMPLETED, FAILED]
+    PaymentStep:
+      type: string
+      enum: [DEBIT, CREDIT]
+      description: Paso en curso del pago (debitar al emisor o abonar al receptor)
+    YankiWalletRequest:
+      type: object
+      required: [documentType, documentNumber, phoneNumber, imei, email]
+      properties:
+        documentType:
+          $ref: '#/components/schemas/DocumentType'
+        documentNumber:
+          type: string
+        phoneNumber:
+          $ref: '#/components/schemas/Phone'
+        imei:
+          type: string
+          pattern: '^\d{15}$'
+        email:
+          type: string
+          format: email
+    YankiWalletResponse:
+      type: object
+      properties:
+        id:
+          type: string
+        documentType:
+          $ref: '#/components/schemas/DocumentType'
+        documentNumber:
+          type: string
+        phoneNumber:
+          type: string
+        email:
+          type: string
+        balance:
+          type: number
+          description: Saldo del monedero (no se usa si tiene tarjeta de débito)
+        debitCardNumber:
+          type: string
+        mainAccountId:
+          type: string
+    DebitCardAssociationRequest:
+      type: object
+      required: [cardNumber]
+      properties:
+        cardNumber:
+          type: string
+          pattern: '^\d{16}$'
+    YankiPaymentRequest:
+      type: object
+      required: [senderPhone, receiverPhone, amount]
+      properties:
+        senderPhone:
+          $ref: '#/components/schemas/Phone'
+        receiverPhone:
+          $ref: '#/components/schemas/Phone'
+        amount:
+          type: number
+          exclusiveMinimum: true
+          minimum: 0
+    YankiPaymentResponse:
+      type: object
+      properties:
+        id:
+          type: string
+        senderPhone:
+          type: string
+        receiverPhone:
+          type: string
+        amount:
+          type: number
+        status:
+          $ref: '#/components/schemas/PaymentStatus'
+        step:
+          $ref: '#/components/schemas/PaymentStep'
+        message:
+          type: string
+        date:
+          type: string
+          example: '2026-12-14T10:15:30.123'
+    ErrorResponse:
+      type: object
+      properties:
+        status:
+          type: integer
+          description: Código HTTP
+        message:
+          type: string
+        timestamp:
+          type: string
+          description: Fecha y hora local ISO-8601 (sin zona horaria)
+          example: '2026-12-14T10:15:30.123'
